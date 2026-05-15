@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  structure_capture [options] STRUCTURE_FILE
+
+Capture 4 VESTA views by rotating around a chosen axis:
+  ~/structure_captures/YYYY-mm-dd-HH-MM-SS/1.png
+  ~/structure_captures/YYYY-mm-dd-HH-MM-SS/2.png
+  ~/structure_captures/YYYY-mm-dd-HH-MM-SS/3.png
+  ~/structure_captures/YYYY-mm-dd-HH-MM-SS/4.png
+
+Options:
+  -o, --output-root DIR   Output root directory (default: ~/structure_captures)
+  -s, --scale N           VESTA export scale (default: 1, env: STRUCTURE_CAPTURE_SCALE)
+  -r, --axis x|y|z        Rotation axis (default: x, env: STRUCTURE_CAPTURE_AXIS)
+  -a, --angle DEG         Rotation angle between captures (default: 90)
+  -t, --timeout SEC       Max seconds to wait for images (default: 90)
+  -l, --linger SEC        Keep VESTA open after capture for inspection (default: 0)
+  --vesta BIN             VESTA executable (default: vesta, env: VESTA_BIN)
+  -h, --help              Show this help
+EOF
+}
+
+die() {
+  printf 'structure_capture: %s\n' "$*" >&2
+  exit 1
+}
+
+output_root="${STRUCTURE_CAPTURE_OUTPUT_ROOT:-$HOME/structure_captures}"
+scale="${STRUCTURE_CAPTURE_SCALE:-1}"
+axis="${STRUCTURE_CAPTURE_AXIS:-x}"
+angle="${STRUCTURE_CAPTURE_ANGLE:-90}"
+timeout_seconds="${STRUCTURE_CAPTURE_TIMEOUT:-90}"
+linger_seconds="${STRUCTURE_CAPTURE_LINGER:-0}"
+vesta_bin="${VESTA_BIN:-vesta}"
+input=""
+
+while (($#)); do
+  case "$1" in
+    -o|--output-root)
+      (($# >= 2)) || die "$1 requires a directory"
+      output_root="$2"
+      shift 2
+      ;;
+    -s|--scale)
+      (($# >= 2)) || die "$1 requires a number"
+      scale="$2"
+      shift 2
+      ;;
+    -r|--axis)
+      (($# >= 2)) || die "$1 requires x, y, or z"
+      axis="$2"
+      shift 2
+      ;;
+    -a|--angle)
+      (($# >= 2)) || die "$1 requires a number"
+      angle="$2"
+      shift 2
+      ;;
+    -t|--timeout)
+      (($# >= 2)) || die "$1 requires a number"
+      timeout_seconds="$2"
+      shift 2
+      ;;
+    -l|--linger)
+      (($# >= 2)) || die "$1 requires a number"
+      linger_seconds="$2"
+      shift 2
+      ;;
+    --vesta)
+      (($# >= 2)) || die "$1 requires an executable"
+      vesta_bin="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      die "unknown option: $1"
+      ;;
+    *)
+      [[ -z "$input" ]] || die "only one structure file is supported"
+      input="$1"
+      shift
+      ;;
+  esac
+done
+
+if (($#)); then
+  [[ -z "$input" ]] || die "only one structure file is supported"
+  input="$1"
+  shift
+fi
+
+[[ -n "$input" ]] || { usage >&2; exit 2; }
+[[ -f "$input" ]] || die "file not found: $input"
+
+command -v "$vesta_bin" >/dev/null 2>&1 || die "VESTA executable not found: $vesta_bin"
+[[ -n "${DISPLAY:-}" ]] || die "DISPLAY is not set; VESTA needs an X11 display"
+
+axis="${axis,,}"
+case "$axis" in
+  x|y|z) ;;
+  *) die "invalid rotation axis: $axis (use x, y, or z)" ;;
+esac
+rotate_command="-rotate_$axis"
+
+input_abs="$(realpath -e -- "$input")"
+base="$(basename -- "$input_abs")"
+lower_base="${base,,}"
+
+case "$lower_base" in
+  poscar|contcar|*.cif|*.vasp|*.vaps|*.vesta) ;;
+  *)
+    printf 'structure_capture: warning: "%s" is not a usual POSCAR/CONTCAR/CIF/VASP filename; trying VESTA anyway.\n' "$base" >&2
+    ;;
+esac
+
+mkdir -p -- "$output_root"
+timestamp="$(date +%Y-%m-%d-%H-%M-%S)"
+out_dir="$output_root/$timestamp"
+suffix=2
+while [[ -e "$out_dir" ]]; do
+  out_dir="$output_root/$timestamp-$suffix"
+  ((suffix++))
+done
+mkdir -p -- "$out_dir"
+
+tmp_log="$(mktemp)"
+vesta_pid=""
+cleanup() {
+  if [[ -n "$vesta_pid" ]] && kill -0 "$vesta_pid" >/dev/null 2>&1; then
+    kill -- "-$vesta_pid" >/dev/null 2>&1 || kill "$vesta_pid" >/dev/null 2>&1 || true
+  fi
+  rm -f -- "$tmp_log"
+}
+trap cleanup EXIT
+
+args=(-open "$input_abs" -flush)
+for i in 1 2 3 4; do
+  args+=(-export_img "scale=$scale" "$out_dir/$i.png")
+  if ((i < 4)); then
+    args+=("$rotate_command" "$angle" -flush)
+  fi
+done
+
+missing=()
+all_image_sizes() {
+  local i path
+  for i in 1 2 3 4; do
+    path="$out_dir/$i.png"
+    [[ -s "$path" ]] || return 1
+    stat -c '%s' -- "$path"
+  done
+}
+
+if command -v setsid >/dev/null 2>&1; then
+  setsid "$vesta_bin" "${args[@]}" >"$tmp_log" 2>&1 &
+else
+  "$vesta_bin" "${args[@]}" >"$tmp_log" 2>&1 &
+fi
+vesta_pid=$!
+
+last_sizes=""
+stable_polls=0
+deadline=$((SECONDS + timeout_seconds))
+
+while ((SECONDS < deadline)); do
+  if sizes="$(all_image_sizes)"; then
+    if [[ "$sizes" == "$last_sizes" ]]; then
+      stable_polls=$((stable_polls + 1))
+    else
+      stable_polls=0
+      last_sizes="$sizes"
+    fi
+
+    if ((stable_polls >= 1)); then
+      break
+    fi
+  fi
+
+  if ! kill -0 "$vesta_pid" >/dev/null 2>&1; then
+    break
+  fi
+
+  sleep 1
+done
+
+for i in 1 2 3 4; do
+  [[ -s "$out_dir/$i.png" ]] || missing+=("$i.png")
+done
+
+if ((${#missing[@]})); then
+  cp -- "$tmp_log" "$out_dir/vesta.log"
+  die "missing output image(s): ${missing[*]}; log saved to $out_dir/vesta.log"
+fi
+
+if [[ "$linger_seconds" =~ ^[0-9]+$ ]] && ((linger_seconds > 0)); then
+  sleep "$linger_seconds"
+fi
+
+if [[ -n "$vesta_pid" ]] && kill -0 "$vesta_pid" >/dev/null 2>&1; then
+  kill -- "-$vesta_pid" >/dev/null 2>&1 || kill "$vesta_pid" >/dev/null 2>&1 || true
+  wait "$vesta_pid" >/dev/null 2>&1 || true
+fi
+vesta_pid=""
+
+printf '%s\n' "$out_dir"

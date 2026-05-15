@@ -1,0 +1,7 @@
+*.log
+.DS_Store
+Thumbs.db
+
+# Local capture output if users choose the repository as output root.
+structure_captures/
+captures/
